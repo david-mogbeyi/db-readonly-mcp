@@ -2,10 +2,11 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { Pool } from 'pg';
 import type { AppConfig } from './config.js';
-import { UnsafeSqlError, validateReadOnlySql, wrapWithLimit } from './sqlGuard.js';
+import { runReadonlyQuery } from './db.js';
+import { UnsafeSqlError, validateReadOnlySql } from './sqlGuard.js';
 
 export function createServer(pool: Pool, config: AppConfig): McpServer {
-  const server = new McpServer({ name: 'db-readonly-mcp', version: '0.1.0' });
+  const server = new McpServer({ name: 'db-readonly-mcp', version: '0.2.0' });
 
   server.registerTool(
     'list_tables',
@@ -49,6 +50,17 @@ export function createServer(pool: Pool, config: AppConfig): McpServer {
          ORDER BY ordinal_position`,
         [table],
       );
+      if (rows.length === 0) {
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: `Table "${table}" was not found in the public schema, or this role cannot read it.`,
+            },
+          ],
+          isError: true,
+        };
+      }
       return { content: [{ type: 'text' as const, text: JSON.stringify(rows, null, 2) }] };
     },
   );
@@ -59,8 +71,8 @@ export function createServer(pool: Pool, config: AppConfig): McpServer {
       title: 'Query (read-only)',
       description:
         `Run a single read-only SELECT (or WITH ... SELECT) query. Results are always capped at ` +
-        `${config.maxLimit} rows regardless of the requested limit. The underlying DB connection only ` +
-        `has SELECT privileges, so writes fail at the database level even if they slip past validation.`,
+        `${config.maxLimit} rows regardless of the requested limit; "truncated" is true when rows were left ` +
+        `out. Queries run in a read-only transaction, so writes fail at the database level.`,
       inputSchema: {
         sql: z
           .string()
@@ -79,9 +91,8 @@ export function createServer(pool: Pool, config: AppConfig): McpServer {
       try {
         const safeSql = validateReadOnlySql(sql);
         const cappedLimit = Math.min(limit ?? config.defaultLimit, config.maxLimit);
-        const wrappedSql = wrapWithLimit(safeSql, cappedLimit);
-        const { rows, rowCount } = await pool.query(wrappedSql);
-        return { content: [{ type: 'text' as const, text: JSON.stringify({ rowCount, rows }, null, 2) }] };
+        const result = await runReadonlyQuery(pool, safeSql, cappedLimit);
+        return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
       } catch (err) {
         if (err instanceof UnsafeSqlError) {
           return {
