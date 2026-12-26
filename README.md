@@ -23,8 +23,8 @@ writes the SQL and runs it through this server:
 
 ```mermaid
 flowchart LR
-    A["AI assistant"] -->|SQL| B["db-readonly-mcp"]
-    B -->|"read-only transaction,<br/>row limit, timeout"| C[("Postgres<br/>SELECT-only role")]
+    A["AI assistant"] -->|SQL| B["<b>db-readonly-mcp</b><br/>read-only transaction<br/>row limit, timeout"]
+    B --> C[("Postgres")]
 ```
 
 > [!WARNING]
