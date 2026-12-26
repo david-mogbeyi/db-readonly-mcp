@@ -90,7 +90,9 @@ DATABASE_URL=postgresql://myapp_readonly:<password>@localhost:5432/myapp
 **Claude Code**
 
 ```bash
-claude mcp add db-readonly -- node --env-file=/absolute/path/to/db-readonly-mcp/.env /absolute/path/to/db-readonly-mcp/dist/index.js
+claude mcp add db-readonly -- node \
+  --env-file=/absolute/path/to/db-readonly-mcp/.env \
+  /absolute/path/to/db-readonly-mcp/dist/index.js
 ```
 
 This adds it to the current project. Use `--scope user` before the name to have it in every
