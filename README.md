@@ -1,69 +1,52 @@
+<div align="center">
+
 # db-readonly-mcp
 
-[![M8ven Score](https://m8ven.ai/badge/mcp/david-mogbeyi-db-readonly-mcp-1wuvzv?v=38f4d0332b81617aa0e1c8bd3fb3cf08)](https://m8ven.ai/mcp/david-mogbeyi-db-readonly-mcp-1wuvzv)
+**Let an AI assistant query your Postgres database without letting it change anything.**
 
-An [MCP](https://modelcontextprotocol.io) server that gives an AI assistant (Claude
-Code, Claude Desktop, or any other MCP client) guarded, **read-only** access to a
-Postgres database. Ask something like "get me all merchants created yesterday" and
-the assistant writes the SQL and runs it through this server, which enforces that the
-query can only ever read data.
+[![M8ven Score](https://m8ven.ai/badge/mcp/david-mogbeyi-db-readonly-mcp-1wuvzv?v=38f4d0332b81617aa0e1c8bd3fb3cf08)](https://m8ven.ai/mcp/david-mogbeyi/db-readonly-mcp)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Node.js 20.6+](https://img.shields.io/badge/node-20.6%2B-339933?logo=nodedotjs&logoColor=white)
+![Postgres only](https://img.shields.io/badge/database-Postgres-4169E1?logo=postgresql&logoColor=white)
 
-Postgres only — no other databases are supported.
+[Quick start](#quick-start) · [Tools](#tools) · [Safety](#safety) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
 
-## Why this exists
+</div>
 
-Letting an assistant query your database directly is genuinely useful for debugging,
-data exploration, and answering "how many X" questions without writing a script every
-time. The risk is obvious: an LLM can hallucinate or be prompted into writing a
-destructive query. This server exists to make that risk close to zero, with several
-independent layers of protection rather than relying on any single one.
+An [MCP](https://modelcontextprotocol.io) server for Claude Code, Claude Desktop and any other
+client that runs MCP servers over stdio. Ask a question in plain English, and the assistant
+writes the SQL and runs it through this server:
 
-## Safety model
+> **You:** How many customers signed up yesterday?
+>
+> **Assistant** runs `SELECT count(*) FROM customers WHERE created_at >= current_date - 1 AND created_at < current_date`
 
-Layered, in order of how much they're actually trusted:
+```mermaid
+flowchart LR
+    A["AI assistant"] -->|SQL| B["<b>db-readonly-mcp</b><br/>read-only transaction<br/>row limit, timeout"]
+    B --> C[("Postgres")]
+```
 
-1. **DB role** — the connection uses a dedicated Postgres role with `SELECT`-only
-   grants. This is the real boundary, so set it up even though the layers below exist.
-2. **Read-only transaction** — every query runs in `BEGIN READ ONLY` and is rolled
-   back afterwards. Postgres refuses writes, including from functions the query calls,
-   and any setting the query changed is undone.
-3. **Single statement** — queries are sent so that Postgres refuses more than one
-   statement, which means a query can't end the transaction it runs in.
-4. **Enforced `LIMIT`** — every query is wrapped in `SELECT * FROM (...) LIMIT N`,
-   capped at `MAX_LIMIT` regardless of what's requested.
-5. **`statement_timeout`** — queries are killed after `STATEMENT_TIMEOUT_MS`.
-6. **Startup log** — logs the connected database/user to stderr on boot, so it's
-   obvious which DB you're pointed at before any query runs.
+> [!WARNING]
+> Use it with development, test or staging databases, not production. Whatever the role can
+> read, the assistant can read too, including personal data.
 
-A read-only transaction doesn't stop everything a powerful role can do: a superuser can
-still call functions that read server files or open other connections. That's why the
-role matters most.
+## Quick start
 
-**Only ever point this server at a dev/test/staging database — never at
-production.** Layers 2-6 are defense in depth; layer 1 (the DB role) is the only
-layer you should actually trust, and even that shouldn't be trusted with prod data.
+You need Node.js 20.6 or newer, and a Postgres database where you can create a role.
 
-## Requirements
-
-- Node.js >= 20
-- A Postgres database you can create a role on
-- An MCP client (e.g. [Claude Code](https://docs.claude.com/en/docs/claude-code),
-  Claude Desktop, or any other client that supports MCP servers over stdio)
-
-## Setup
-
-### 1. Clone and install
+### 1. Install and build
 
 ```bash
 git clone https://github.com/david-mogbeyi/db-readonly-mcp.git
 cd db-readonly-mcp
 npm install
+npm run build
 ```
 
-### 2. Create the read-only role
+### 2. Create a read-only role
 
-Run this against your target Postgres database — replace the role name, password,
-database name, and schema/owner if your app uses something other than `public`:
+Run this on your database, with your own names and password:
 
 ```sql
 CREATE ROLE myapp_readonly WITH LOGIN PASSWORD '<choose-a-password>';
@@ -71,186 +54,173 @@ GRANT CONNECT ON DATABASE myapp TO myapp_readonly;
 GRANT USAGE ON SCHEMA public TO myapp_readonly;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO myapp_readonly;
 
--- Keeps future tables (new migrations) readable automatically, without
--- re-running this grant every time the schema changes.
+-- Makes tables created later readable too
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO myapp_readonly;
 ```
 
-If your schema isn't `public`, or you have multiple schemas, repeat the `GRANT
-USAGE`/`GRANT SELECT`/`ALTER DEFAULT PRIVILEGES` lines for each one. This server
-currently only queries the `public` schema for `list_tables`/`describe_table`, but
-`query_readonly` can reference any schema the role has been granted access to.
+> [!NOTE]
+> The last line only covers tables created by the role that runs it. If your migrations use
+> another role, add it: `ALTER DEFAULT PRIVILEGES FOR ROLE <migration_role> IN SCHEMA ...`
 
-### 3. Configure
+<details>
+<summary>Using a schema other than <code>public</code></summary>
+
+<br/>
+
+Repeat the `GRANT USAGE`, `GRANT SELECT` and `ALTER DEFAULT PRIVILEGES` lines for each schema.
+`query_readonly` can read any schema the role can. `list_tables` and `describe_table` only cover
+`public`.
+
+</details>
+
+### 3. Add the connection string
 
 ```bash
 cp .env.example .env
 ```
 
-Edit `.env` and set `DATABASE_URL` to the readonly role's connection string:
+Set `DATABASE_URL` in `.env` to the new role:
 
 ```bash
 DATABASE_URL=postgresql://myapp_readonly:<password>@localhost:5432/myapp
 ```
 
-See [Configuration](#configuration) below for the other variables.
+### 4. Connect your client
 
-### 4. Build
+**Claude Code**
 
 ```bash
-npm run build
+claude mcp add db-readonly -- node \
+  --env-file=/absolute/path/to/db-readonly-mcp/.env \
+  /absolute/path/to/db-readonly-mcp/dist/index.js
 ```
 
-This compiles `src/` to `dist/` via `tsc`. Re-run it after pulling changes or editing
-source.
+This adds it to the current project. Use `--scope user` before the name to have it in every
+project. See the [Claude Code MCP docs](https://code.claude.com/docs/en/mcp) for more.
 
-## Register with an MCP client
+**Claude Desktop and other clients**
 
-### Claude Code
-
-In the project you want to query from, add an `.mcp.json` (or edit your existing
-one):
+Add this to the client's MCP config, which is `claude_desktop_config.json` for Claude Desktop:
 
 ```json
 {
   "mcpServers": {
     "db-readonly": {
       "command": "node",
-      "args": ["/absolute/path/to/db-readonly-mcp/dist/index.js"],
-      "env": {
-        "DATABASE_URL": "postgresql://myapp_readonly:<password>@localhost:5432/myapp"
-      }
+      "args": [
+        "--env-file=/absolute/path/to/db-readonly-mcp/.env",
+        "/absolute/path/to/db-readonly-mcp/dist/index.js"
+      ]
     }
   }
 }
 ```
 
-Replace `/absolute/path/to/db-readonly-mcp` with wherever you cloned this repo.
-Restart Claude Code (or reconnect MCP servers) to pick it up.
-
-You can also register it globally rather than per-project — see the [Claude Code MCP
-docs](https://docs.claude.com/en/docs/claude-code/mcp) for `claude mcp add` and scope
-options.
-
-### Claude Desktop / other MCP clients
-
-Any client that supports MCP servers over stdio can use this the same way: point it
-at `node /absolute/path/to/db-readonly-mcp/dist/index.js` with `DATABASE_URL` (and
-optionally the other env vars below) set in its environment. See your client's docs
-for where its MCP server config lives — for Claude Desktop this is
-`claude_desktop_config.json`, using the same `command`/`args`/`env` shape as above.
-
-## Configuration
-
-All configuration is via environment variables (set in `.env` for local runs, or in
-the `env` block of your MCP client config).
-
-| Variable                | Required | Default | Description                                                              |
-| ------------------------ | :------: | :-----: | -------------------------------------------------------------------------- |
-| `DATABASE_URL`           |    Yes   |    —    | Postgres connection string for the read-only role.                       |
-| `DEFAULT_LIMIT`          |    No    |   100   | Row limit applied when a query doesn't specify one.                      |
-| `MAX_LIMIT`              |    No    |   1000  | Hard ceiling on rows returned, regardless of what's requested.           |
-| `STATEMENT_TIMEOUT_MS`   |    No    |   5000  | Postgres `statement_timeout` for every query, in milliseconds.           |
+Restart the client, then ask it to list your tables.
 
 ## Tools
 
-The server exposes three tools to the assistant:
+| Tool | What it does |
+| --- | --- |
+| `list_tables` | Lists the tables in the `public` schema. |
+| `describe_table` | Shows a table's columns, types, defaults, and whether each can be null. |
+| `query_readonly` | Runs one `SELECT` or `WITH ... SELECT` query, with an optional `limit`. |
 
-### `list_tables`
-
-Lists tables in the `public` schema. No arguments.
+An example `query_readonly` call and its result:
 
 ```json
-→ [
-    { "table_name": "merchants" },
-    { "table_name": "orders" },
-    ...
+{ "sql": "SELECT id, name, joined_on FROM customers ORDER BY id", "limit": 2 }
+```
+
+```json
+{
+  "rowCount": 2,
+  "truncated": true,
+  "rows": [
+    { "id": 1, "name": "Ada", "joined_on": "2026-12-25" },
+    { "id": 2, "name": "Tunde", "joined_on": "2026-12-26" }
   ]
+}
 ```
 
-### `describe_table(table)`
+- **`truncated`** is `true` when the query had more rows than the limit, so `rowCount` isn't the total.
+- **Dates:** `date` and `timestamp` values are returned as stored. `timestamptz` values are ISO strings in UTC.
+- **Repeated column names:** the last column keeps the name, and earlier ones get a suffix such as `id_1`.
 
-Columns, types, nullability, and defaults for a table in the `public` schema.
+## Safety
 
-```json
-{ "table": "merchants" }
-→ [
-    { "column_name": "id", "data_type": "uuid", "is_nullable": "NO", "column_default": "gen_random_uuid()" },
-    { "column_name": "created_at", "data_type": "timestamp with time zone", "is_nullable": "NO", "column_default": "now()" },
-    ...
-  ]
-```
+An assistant can get a query wrong, or be tricked into writing a harmful one. Several layers
+stand in the way:
 
-Returns an error if the table doesn't exist or the role can't read it.
+| Layer | What it does |
+| --- | --- |
+| **`SELECT`-only role** | The role has no permission to write. This is the layer to rely on. |
+| **Read-only transaction** | Postgres refuses writes, including from functions a query calls. Every query is rolled back, which also undoes any setting it changed. |
+| **One statement at a time** | Postgres refuses more than one statement, so a query can't end its own transaction. |
+| **Row limit** | Every query gets a `LIMIT`, never above `MAX_LIMIT`. |
+| **Timeout** | Postgres stops a query that runs longer than `STATEMENT_TIMEOUT_MS`. |
+| **Startup log** | Prints the connected user and database, so you can see where it points. |
 
-### `query_readonly(sql, limit?)`
+> [!IMPORTANT]
+> Don't skip the `SELECT`-only role. A superuser can still call functions that read server files
+> or open other connections, and a read-only transaction doesn't stop those.
 
-Runs a single guarded `SELECT` (or `WITH ... SELECT`) statement. `limit` is optional
-and capped at `MAX_LIMIT` even if a larger value is passed.
+## Configuration
 
-```json
-{ "sql": "SELECT id, name, created_at FROM merchants WHERE created_at > now() - interval '1 day'" }
-→ { "rowCount": 3, "truncated": false, "rows": [ { "id": "...", "name": "...", "created_at": "..." }, ... ] }
-```
+Set these in `.env`, or in the `env` block of your client's config.
 
-- `truncated` is `true` when the query had more rows than the limit, so `rowCount` is
-  not the total.
-- `date` and `timestamp` values are returned as stored (`2026-12-26`,
-  `2026-12-26 10:00:00`). `timestamptz` values are ISO strings in UTC.
-- If two columns have the same name, the last keeps it and earlier ones get a suffix
-  (`id_1`, `id`).
+| Variable | Default | Description |
+| --- | :---: | --- |
+| `DATABASE_URL` | required | Connection string for the read-only role. |
+| `DEFAULT_LIMIT` | `100` | Row limit when a query doesn't ask for one. |
+| `MAX_LIMIT` | `1000` | The most rows a query can return. |
+| `STATEMENT_TIMEOUT_MS` | `5000` | How long a query can run, in milliseconds. |
 
-Anything that isn't a single `SELECT`/`WITH` statement is refused, with an explanation
-of why.
+## Troubleshooting
 
-## Local development
+| What you see | What to do |
+| --- | --- |
+| `DATABASE_URL environment variable is required` | Check that `.env` exists and that the `--env-file` path is right. |
+| The client says the connection closed | The server couldn't reach the database. Run `npm start` in this folder to see the error. |
+| The startup log shows the wrong database or user | Correct `DATABASE_URL`, then restart the client. |
+| `Query rejected: ...` | The query must start with `SELECT` or `WITH`. |
+| `cannot execute ... in a read-only transaction` | The query, or a function it calls, tried to write. It was blocked on purpose. |
+| `permission denied for table ...` | The role can't read that table. Run the grants in [step 2](#2-create-a-read-only-role) again. |
+| `canceling statement due to statement timeout` | Make the query faster, or raise `STATEMENT_TIMEOUT_MS`. |
+
+## Development
 
 ```bash
-npm run dev   # runs src/index.ts directly via tsx, loads .env via Node's --env-file
-npm test      # runs the test suite; tests that need a database are skipped
+npm run dev   # run from source, using .env
+npm test      # run the tests; those that need a database are skipped
 ```
 
-To include the tests that run against a real Postgres, point them at a disposable
-server, using a role that can create databases and roles. They create their own database
-and role, and drop both afterwards:
+To run every test, use a disposable Postgres server and a role that can create databases and
+roles. The tests create their own database and role, and drop both afterwards.
 
 ```bash
 TEST_ADMIN_DATABASE_URL=postgresql://postgres@localhost:5432/postgres npm test
 ```
 
-### Project structure
+<details>
+<summary>Project structure</summary>
 
 ```
 src/
-  index.ts    # entrypoint: loads config, opens the pool, connects the stdio transport
-  server.ts   # MCP server setup and tool definitions (readOnly/destructive/idempotent/openWorld hints)
-  sqlGuard.ts # checks the input is a query, and adds the LIMIT
-  db.ts       # Postgres pool setup, and running a query in a read-only transaction
-  config.ts   # env var loading/validation
-test/
-  *.test.ts   # unit tests for sqlGuard/config, tool-level tests against server.ts with a fake
-              # pg Pool, and integration.test.ts, which needs a real Postgres
+  index.ts     starts the server
+  server.ts    defines the three tools
+  db.ts        connects to Postgres and runs queries in a read-only transaction
+  sqlGuard.ts  checks the input is a query, and adds the LIMIT
+  config.ts    reads the environment variables
+test/          unit tests, plus integration.test.ts for a real Postgres
 ```
 
-## Troubleshooting
-
-- **"DATABASE_URL environment variable is required"** — `.env` is missing or not
-  being loaded; confirm it exists (from `cp .env.example .env`) and that your MCP
-  client's `env` block or `npm run dev`/`npm start` is picking it up.
-- **Server logs the wrong database/user on startup** — check `DATABASE_URL`; the
-  startup log (`connected as "..." to database "..."`) is printed specifically so
-  this is easy to catch before any query runs.
-- **"Query rejected: ..."** — the query didn't start with `SELECT` or `WITH`.
-- **"cannot execute ... in a read-only transaction"** — the query, or a function it
-  calls, tried to write. This is the safety model working as intended, not a bug.
-- **Query hangs then errors** — likely hitting `STATEMENT_TIMEOUT_MS`; raise it in
-  `.env` if your workload legitimately needs longer, or optimize the query.
+</details>
 
 ## Contributing
 
-Issues and PRs welcome. This is intentionally a small, auditable tool — the goal is
-to keep the safety model simple enough to read in full, not to grow it into a general
-query builder.
+Issues and pull requests are welcome. The aim is to stay small enough that you can read all of
+the code before trusting it with a database. See the [changelog](CHANGELOG.md) for what's new.
 
 ## License
 
