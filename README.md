@@ -23,18 +23,24 @@ independent layers of protection rather than relying on any single one.
 Layered, in order of how much they're actually trusted:
 
 1. **DB role** — the connection uses a dedicated Postgres role with `SELECT`-only
-   grants. This is the real boundary: even if every other layer were bypassed, the
-   role can't write.
-2. **Query validation** — rejects anything that isn't a single `SELECT`/`WITH ...
-   SELECT` statement (no semicolon-stacked statements, no DDL/DML keywords).
-3. **Enforced `LIMIT`** — every query is wrapped in `SELECT * FROM (...) LIMIT N`,
+   grants. This is the real boundary, so set it up even though the layers below exist.
+2. **Read-only transaction** — every query runs in `BEGIN READ ONLY` and is rolled
+   back afterwards. Postgres refuses writes, including from functions the query calls,
+   and any setting the query changed is undone.
+3. **Single statement** — queries are sent so that Postgres refuses more than one
+   statement, which means a query can't end the transaction it runs in.
+4. **Enforced `LIMIT`** — every query is wrapped in `SELECT * FROM (...) LIMIT N`,
    capped at `MAX_LIMIT` regardless of what's requested.
-4. **`statement_timeout`** — queries are killed after `STATEMENT_TIMEOUT_MS`.
-5. **Startup log** — logs the connected database/user to stderr on boot, so it's
+5. **`statement_timeout`** — queries are killed after `STATEMENT_TIMEOUT_MS`.
+6. **Startup log** — logs the connected database/user to stderr on boot, so it's
    obvious which DB you're pointed at before any query runs.
 
+A read-only transaction doesn't stop everything a powerful role can do: a superuser can
+still call functions that read server files or open other connections. That's why the
+role matters most.
+
 **Only ever point this server at a dev/test/staging database — never at
-production.** Layers 2-5 are defense in depth; layer 1 (the DB role) is the only
+production.** Layers 2-6 are defense in depth; layer 1 (the DB role) is the only
 layer you should actually trust, and even that shouldn't be trusted with prod data.
 
 ## Requirements
@@ -175,6 +181,8 @@ Columns, types, nullability, and defaults for a table in the `public` schema.
   ]
 ```
 
+Returns an error if the table doesn't exist or the role can't read it.
+
 ### `query_readonly(sql, limit?)`
 
 Runs a single guarded `SELECT` (or `WITH ... SELECT`) statement. `limit` is optional
@@ -182,18 +190,32 @@ and capped at `MAX_LIMIT` even if a larger value is passed.
 
 ```json
 { "sql": "SELECT id, name, created_at FROM merchants WHERE created_at > now() - interval '1 day'" }
-→ { "rowCount": 3, "rows": [ { "id": "...", "name": "...", "created_at": "..." }, ... ] }
+→ { "rowCount": 3, "truncated": false, "rows": [ { "id": "...", "name": "...", "created_at": "..." }, ... ] }
 ```
 
-Anything that isn't a single `SELECT`/`WITH` statement — multiple statements, DDL,
-DML, `SET`, etc. — is rejected before it reaches the database, with an explanation of
-why.
+- `truncated` is `true` when the query had more rows than the limit, so `rowCount` is
+  not the total.
+- `date` and `timestamp` values are returned as stored (`2026-12-26`,
+  `2026-12-26 10:00:00`). `timestamptz` values are ISO strings in UTC.
+- If two columns have the same name, the last keeps it and earlier ones get a suffix
+  (`id_1`, `id`).
+
+Anything that isn't a single `SELECT`/`WITH` statement is refused, with an explanation
+of why.
 
 ## Local development
 
 ```bash
 npm run dev   # runs src/index.ts directly via tsx, loads .env via Node's --env-file
-npm test      # runs the test suite (no database required)
+npm test      # runs the test suite; tests that need a database are skipped
+```
+
+To include the tests that run against a real Postgres, point them at a disposable
+server, using a role that can create databases and roles. They create their own database
+and role, and drop both afterwards:
+
+```bash
+TEST_ADMIN_DATABASE_URL=postgresql://postgres@localhost:5432/postgres npm test
 ```
 
 ### Project structure
@@ -202,12 +224,12 @@ npm test      # runs the test suite (no database required)
 src/
   index.ts    # entrypoint: loads config, opens the pool, connects the stdio transport
   server.ts   # MCP server setup and tool definitions (readOnly/destructive/idempotent/openWorld hints)
-  sqlGuard.ts # query validation (layer 2 of the safety model)
-  db.ts       # Postgres pool setup (statement_timeout, pool size)
+  sqlGuard.ts # checks the input is a query, and adds the LIMIT
+  db.ts       # Postgres pool setup, and running a query in a read-only transaction
   config.ts   # env var loading/validation
 test/
-  *.test.ts   # unit tests for sqlGuard/config, and tool-level tests against server.ts using
-              # an in-memory MCP client/server pair with a fake pg Pool (no real database needed)
+  *.test.ts   # unit tests for sqlGuard/config, tool-level tests against server.ts with a fake
+              # pg Pool, and integration.test.ts, which needs a real Postgres
 ```
 
 ## Troubleshooting
@@ -218,9 +240,9 @@ test/
 - **Server logs the wrong database/user on startup** — check `DATABASE_URL`; the
   startup log (`connected as "..." to database "..."`) is printed specifically so
   this is easy to catch before any query runs.
-- **"Query rejected: ..."** — the query either wasn't a single `SELECT`/`WITH`
-  statement or contained a disallowed keyword. This is layer 2 of the safety model
-  working as intended, not a bug.
+- **"Query rejected: ..."** — the query didn't start with `SELECT` or `WITH`.
+- **"cannot execute ... in a read-only transaction"** — the query, or a function it
+  calls, tried to write. This is the safety model working as intended, not a bug.
 - **Query hangs then errors** — likely hitting `STATEMENT_TIMEOUT_MS`; raise it in
   `.env` if your workload legitimately needs longer, or optimize the query.
 

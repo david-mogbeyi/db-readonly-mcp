@@ -19,6 +19,26 @@ function fakePool(query: FakeQuery): Pool {
   return { query } as unknown as Pool;
 }
 
+// query_readonly checks out a client and runs its query between BEGIN and ROLLBACK.
+function fakeQueryPool(onQuery: (sql: string) => void, columns: string[], rows: unknown[][]): Pool {
+  const client = {
+    query: async (query: string | { text: string }) => {
+      if (typeof query === 'string') return {};
+      onQuery(query.text);
+      return { fields: columns.map((name) => ({ name })), rows };
+    },
+    on: () => client,
+    off: () => client,
+    release: () => {},
+  };
+  return { connect: async () => client } as unknown as Pool;
+}
+
+function untouchablePool(): Pool {
+  const connect = () => assert.fail('the database should not be used');
+  return { connect, query: connect } as unknown as Pool;
+}
+
 async function connectedClient(pool: Pool, config: AppConfig = TEST_CONFIG): Promise<Client> {
   const server = createServer(pool, config);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -74,13 +94,10 @@ test('describe_table passes the table name through as a parameter', async () => 
   ]);
 });
 
-test('query_readonly wraps the query with the configured default limit', async () => {
+test('query_readonly asks for one row more than the configured default limit', async () => {
   let receivedSql = '';
   const client = await connectedClient(
-    fakePool(async (sql) => {
-      receivedSql = sql;
-      return { rows: [{ id: 1 }], rowCount: 1 };
-    }),
+    fakeQueryPool((sql) => (receivedSql = sql), ['id'], [[1]]),
     { ...TEST_CONFIG, defaultLimit: 25 },
   );
 
@@ -90,16 +107,14 @@ test('query_readonly wraps the query with the configured default limit', async (
   });
 
   assert.equal(result.isError, undefined);
-  assert.equal(receivedSql, 'SELECT * FROM (SELECT id FROM merchants) AS _guarded_sub LIMIT 25');
+  assert.equal(receivedSql, 'SELECT * FROM (SELECT id FROM merchants\n) AS _guarded_sub LIMIT 26');
   const text = (result.content as Array<{ type: string; text: string }>)[0].text;
-  assert.deepEqual(JSON.parse(text), { rowCount: 1, rows: [{ id: 1 }] });
+  assert.deepEqual(JSON.parse(text), { rowCount: 1, truncated: false, rows: [{ id: 1 }] });
 });
 
 test('query_readonly rejects a requested limit above maxLimit at the schema level', async () => {
   const client = await connectedClient(
-    fakePool(async () => {
-      throw new Error('pool.query should not be called for an out-of-range limit');
-    }),
+    untouchablePool(),
     { ...TEST_CONFIG, maxLimit: 50 },
   );
 
@@ -113,10 +128,7 @@ test('query_readonly rejects a requested limit above maxLimit at the schema leve
 test('query_readonly honors an explicit limit within range', async () => {
   let receivedSql = '';
   const client = await connectedClient(
-    fakePool(async (sql) => {
-      receivedSql = sql;
-      return { rows: [], rowCount: 0 };
-    }),
+    fakeQueryPool((sql) => (receivedSql = sql), [], []),
     { ...TEST_CONFIG, maxLimit: 50 },
   );
 
@@ -125,14 +137,12 @@ test('query_readonly honors an explicit limit within range', async () => {
     arguments: { sql: 'SELECT 1', limit: 10 },
   });
 
-  assert.match(receivedSql, /LIMIT 10$/);
+  assert.match(receivedSql, /LIMIT 11$/);
 });
 
 test('query_readonly rejects unsafe SQL without touching the pool', async () => {
   const client = await connectedClient(
-    fakePool(async () => {
-      throw new Error('pool.query should not be called for rejected SQL');
-    }),
+    untouchablePool(),
   );
 
   const result = await client.callTool({
